@@ -1,11 +1,15 @@
 import { db, save, backup, restore } from './store.js';
-import { BUILTIN, blankCourse } from './courses.js';
+import { BUILTIN, blankCourse, builtinGeo } from './courses.js';
 import * as S from './scoring.js';
 import * as T from './stats.js';
 import { DRILLS, forFocus } from './drills.js';
-import { dist, greenDistances, hazardsAhead, along, show, YD } from './geo.js';
-import { HoleMap } from './map.js';
-import { scene } from './art.js';
+import { legs, land, drop, derive, marksOn } from './shots.js';
+import { board, strokes, newPlayer } from './friends.js';
+import { wind, plays } from './wind.js';
+import { advice } from './advice.js';
+import { dist, bearing, greenDistances, hazardsAhead, along, show, YD } from './geo.js';
+import { HoleMap, savePhotos } from './map.js';
+import { scene, patch, icon } from './art.js';
 import { findCourses, searchPlace, loadHoles, holeWarning } from './osm.js';
 
 const $ = s => document.querySelector(s), view = $('#view'), set = db.settings;
@@ -15,7 +19,7 @@ const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 const u = () => set.units === 'yd' ? 'yd' : 'm', D = m => show(m, set.units);
 const over = n => n === 0 ? 'level' : n > 0 ? '+' + n : String(n);
 const niceDate = d => new Date(d + 'T12:00').toLocaleDateString('en-ZA', { day: 'numeric', month: 'short', year: 'numeric' });
-const CLUBS = ['Driver', '3 wood', '5 wood', 'Hybrid', '3 iron', '4 iron', '5 iron', '6 iron', '7 iron', '8 iron', '9 iron', 'PW', 'GW', 'SW', 'LW', 'Putter'];
+const CLUBS = ['Driver', '3 wood', '5 wood', 'Hybrid', '3 iron', '4 iron', '5 iron', '6 iron', '7 iron', '8 iron', '9 iron', 'PW', 'AW', 'SW', 'LW', 'Putter'];
 let tab = 'home', pane = 'map', hole = 0, map = null, me = null, watch = null, target = null, edit = null, editCourse = null, editTool = 'tee', statCourse = null, gpsNote = '', busy = '';
 
 function keep() { if (!save()) toast('Your phone refused to save. Download a backup now, under Setup.', 1); }
@@ -25,13 +29,13 @@ const close = () => $('#dlg').close();
 
 // ---------- courses ----------
 function courses() {
-  const base = BUILTIN.map(c => ({ ...c, ...(db.courses[c.id] ?? {}) }));
+  const base = BUILTIN.map(c => { const o = db.courses[c.id] ?? {}, geo = { ...o.geo }; for (const [i, g] of Object.entries(builtinGeo(c.id))) if (geo[i]?.src !== 'hand') geo[i] = g; return { ...c, ...o, geo }; });
   return [...base, ...Object.values(db.courses).filter(c => c.custom)];
 }
 const course = id => courses().find(c => c.id === id);
 function own(id) { const b = BUILTIN.find(c => c.id === id); return db.courses[id] ??= b ? {} : blankCourse(id, 'New course'); }
 function geoOf(id, i) { return course(id)?.geo?.[i] ?? null; }
-function setGeo(id, i, fn) { const o = own(id); o.geo ??= {}; const g = o.geo[i] ??= { src: 'hand' }; fn(g); keep(); }
+function setGeo(id, i, fn) { const o = own(id); o.geo ??= {}; const g = o.geo[i] = { ...(o.geo[i]?.src === 'hand' ? o.geo[i] : structuredClone(geoOf(id, i)) ?? {}), src: 'hand' }; fn(g); keep(); }
 const mapped = c => Object.values(c.geo ?? {}).filter(g => g.tee && g.green?.c).length;
 const warn = (c, i) => holeWarning(c.geo?.[i], Math.max(...c.tees.map(t => t.len[i] ?? 0)), Math.min(...c.tees.map(t => t.len[i] ?? 1e9)));
 
@@ -41,9 +45,11 @@ function gps(on) {
   if (watch != null) return;
   if (!navigator.geolocation) { gpsNote = "This browser can't share your position."; return; }
   gpsNote = 'Finding you…';
-  watch = navigator.geolocation.watchPosition(p => { me = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, t: Date.now() }; gpsNote = ''; live(); },
+  watch = navigator.geolocation.watchPosition(p => { me = { lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, t: Date.now() }; gpsNote = ''; live(); walkOn(); },
     e => { if (e.code === 1) { gpsNote = 'Location is off. Allow it for this app in your iPhone settings.'; gps(false); } else gpsNote = 'No position yet. Step into the open.'; live(); }, { enableHighAccuracy: true, maximumAge: 1000, timeout: 20000 });
 }
+/** Moves to the next hole when you reach its tee with this hole's score already in. */
+function walkOn() { if (tab !== 'play' || pane !== 'map' || !db.live || $('#dlg').open || H().score == null || me.acc > 20) return; const n = (hole + 1) % 18, g = geoOf(db.live.courseId, n); if (db.live.holes[n].score == null && g?.tee && dist(me, g.tee) < 30) { act.hole(1); toast(`Hole ${n + 1}`); } }
 const freshMe = () => me && Date.now() - me.t < 20000 ? me : null;
 setInterval(() => { if (watch != null && me && !freshMe()) { gpsNote = 'Position lost. Waiting for a new one.'; live(); } }, 5000);
 document.addEventListener('visibilitychange', () => { if (watch == null) return; if (document.hidden) { navigator.geolocation.clearWatch(watch); watch = null; me = null; gps.paused = true; } else gps(true); });
@@ -55,7 +61,7 @@ const btn = (act, label, cls = '', data = '') => `<button class="btn ${cls}" dat
 function tabs() {
   const live = db.live ? 'Play' : 'Start';
   const t = [['home', 'Home'], ['play', live], ['stats', 'Stats'], ['range', 'Range'], ['setup', 'Setup']];
-  $('#tabs').innerHTML = t.map(([k, n]) => `<button data-act="tab" data-v="${k}" ${tab === k ? 'aria-current="page"' : ''}><i class="ic ${k}" aria-hidden="true"></i>${n}</button>`).join('');
+  $('#tabs').innerHTML = t.map(([k, n]) => `<button data-act="tab" data-v="${k}" ${tab === k ? 'aria-current="page"' : ''}>${icon(k)}${n}</button>`).join('');
 }
 function render() {
   map?.destroy(); map = null; document.documentElement.dataset.theme = set.theme; if (tab !== 'play' && tab !== 'edit') gps(false);
@@ -66,19 +72,19 @@ function render() {
 
 // ---------- home ----------
 function home() {
-  if (!set.started) return `<canvas id="scene" aria-hidden="true"></canvas>${title('Break 90')}<section class="panel"><h2>Player one</h2>
+  if (!set.started) return `<div id="scene" aria-hidden="true"></div>${title('Break 90')}<section class="panel"><h2>First tee</h2>
     <label>Your best 18 holes so far<input id="w-best" type="number" inputmode="numeric" min="55" max="180" placeholder="For example 92"></label>
     <label>Score you want to reach<input id="w-goal" type="number" inputmode="numeric" min="60" max="130" value="89"></label>
     <label>Distances<select id="w-units"><option value="m">Metres</option><option value="yd">Yards</option></select></label>${btn('begin', 'Start', 'go wide')}</section>
     <p class="hint">On iPhone, add this page to your Home Screen before you enter anything. Tap Share, then Add to Home Screen, and open it from there. The Home Screen app keeps its own separate rounds.</p>`;
   const b = T.best(db.rounds, set.best), ms = T.milestones(db.rounds, set.goal), f = T.focus(db.rounds, set.goal), last = [...db.rounds].sort(byDate)[0];
   const old = db.rounds.length && (!set.lastBackup || (Date.now() - set.lastBackup) > 30 * 864e5);
-  return `<canvas id="scene" aria-hidden="true"></canvas>${title('Break 90')}
+  return `<div id="scene" aria-hidden="true"></div>${title('Break 90')}
   <section class="score"><div><span>Best</span><b>${b ?? '–'}</b></div><div><span>Goal</span><b class="gold">${set.goal}</b></div><div><span>To go</span><b>${b == null ? '–' : Math.max(0, b - set.goal)}</b></div></section>
   ${b != null && b <= set.goal ? `<section class="panel win"><h2>Goal reached</h2><p>You shot ${b}. Ready for the next one?</p>${btn('newgoal', `Aim for ${b - 2}`, 'go')}</section>` : ''}
   ${db.live ? btn('tab', `Continue at ${esc(db.live.courseName)}`, 'go wide', 'data-v="play"') : btn('tab', 'Start a round', 'go wide', 'data-v="play"')}
-  <section class="panel"><h2>Work on this</h2>${f.ready ? `<p class="big">${T.AREAS[f.area]}</p><p>${f.why}</p>${btn('tab', 'See the drills', '', 'data-v="range"')}` : `<p>Record ${Math.ceil((f.need - f.have) / 18)} more full round${f.need - f.have > 18 ? 's' : ''} with putts, chips and penalties, and your main weakness will show here.</p>`}</section>
-  <section class="panel"><h2>Trophies</h2><ul class="trophies">${ms.map(m => `<li class="${m.done ? 'won' : ''}"><i class="cup" aria-hidden="true"></i><span>${m.name}<small>${m.done ? 'Won' : 'Not yet'}</small></span></li>`).join('')}</ul></section>
+  <section class="panel butter"><h2>Work on this</h2>${f.ready ? `<p class="big">${T.AREAS[f.area]}</p><p>${f.why}</p>${btn('tab', 'See the drills', '', 'data-v="range"')}` : `<p>Record ${Math.ceil((f.need - f.have) / 18)} more full round${f.need - f.have > 18 ? 's' : ''} with putts, chips and penalties, and your main weakness will show here.</p>`}</section>
+  <section class="panel"><h2>Patches</h2><ul class="trophies">${ms.map(m => `<li class="${m.done ? 'won' : ''}">${patch(m.id, m.done, set.goal)}<span>${m.name}<small>${m.done ? 'Won' : 'Not yet'}</small></span></li>`).join('')}</ul></section>
   ${last ? `<section class="panel"><h2>Last round</h2>${rowRound(last)}</section>` : ''}
   ${old ? `<section class="panel"><h2>Save a backup</h2><p>Your rounds are stored only on this phone.</p>${btn('backup', 'Download backup')}</section>` : ''}`;
 }
@@ -90,16 +96,17 @@ function play() {
   const r = db.live; if (!r) return startForm();
   const par = r.par[hole], h = r.holes[hole], plan = S.personalPar(r.par, r.si, S.targetFor(S.sum(r.par), set.goal)), t = S.roundTotals(r), d = S.planDelta(r, plan);
   return `<header class="hole"><button data-act="hole" data-v="-1" aria-label="Previous hole">◀</button><button class="mid" data-act="card" aria-label="Show full scorecard"><b>${hole + 1}</b><span>Par ${par}<small>${r.len[hole] ? D(r.len[hole]) + ' ' + u() : ''} · SI ${r.si[hole] ?? '–'}</small></span><span class="mine">You ${plan[hole]}<small>${t.holes ? `${t.score} (${over(t.over)})` : 'No score yet'}</small></span></button><button data-act="hole" data-v="1" aria-label="Next hole">▶</button></header>
-  ${t.holes ? `<p class="plan ${d > 0 ? 'behind' : 'ahead'}">${d === 0 ? 'Right on your plan' : d < 0 ? `${-d} ahead of your plan` : `${d} behind your plan`} for ${S.targetFor(S.sum(r.par), set.goal)}</p>` : ''}
-  <div class="seg" role="group" aria-label="View"><button data-act="pane" data-v="map" aria-pressed="${pane === 'map'}">Map</button><button data-act="pane" data-v="score" aria-pressed="${pane === 'score'}">Score</button></div>
+  ${t.holes && pane !== 'map' ? `<p class="plan ${d > 0 ? 'behind' : 'ahead'}">${d === 0 ? 'Right on your plan' : d < 0 ? `${-d} ahead of your plan` : `${d} behind your plan`} for ${S.targetFor(S.sum(r.par), set.goal)}</p>` : ''}
+  ${pane === 'map' && geoOf(r.courseId, hole)?.green?.c ? '' : `<div class="seg" role="group" aria-label="View"><button data-act="pane" data-v="map" aria-pressed="${pane === 'map'}">Map</button><button data-act="pane" data-v="score" aria-pressed="${pane === 'score'}">Score</button></div>`}
   ${pane === 'map' ? mapPane(r) : scorePane(h, par)}`;
 }
 function startForm() {
-  const cs = courses(), sel = startForm.c ??= cs[0].id, c = course(sel) ?? cs[0];
+  startForm.f ??= new Set(); const cs = courses(), sel = startForm.c ??= cs[0].id, c = course(sel) ?? cs[0];
   return `${title('Tee off')}<section class="panel"><label>Course<select data-ch="startcourse">${cs.map(x => `<option value="${esc(x.id)}" ${x.id === c.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select></label>
   <label>Tees<select id="st-tee">${c.tees.map((t, i) => `<option value="${i}" ${/white/i.test(t.name) ? 'selected' : ''}>${esc(t.name)}${t.len.every(x => x) ? `, ${D(S.sum(t.len))} ${u()}` : ''}</option>`).join('')}</select></label>
-  <label>First hole<select id="st-hole"><option value="0">1</option><option value="9">10</option></select></label><label>Date<input type="date" id="st-date" value="${today()}" max="${today()}"></label>${btn('start', 'Play', 'go wide')}
-  <p class="hint">${mapped(c)} of 18 holes have map points.${mapped(c) < 18 ? ' Scoring works without them.' : ''} ${c.note ? esc(c.note) : ''}</p>${mapped(c) < 18 ? btn('edit', 'Set up the map', '', `data-v="${esc(c.id)}"`) : ''}</section>
+  <label>First hole<select id="st-hole"><option value="0">1</option><option value="9">10</option></select></label><label>Date<input type="date" id="st-date" value="${today()}" max="${today()}"></label><h3>Playing with</h3><p class="hint">Friends' scores stay on this round. Your stats only ever use your own.</p>${db.friends.length ? `<div class="chips">${db.friends.map((f, i) => `<button data-act="pickfriend" data-v="${i}" aria-pressed="${startForm.f.has(f.name)}">${esc(f.name)}</button>`).join('')}</div>` : ''}${btn('newfriend', 'Add a friend')}
+  ${startForm.f.size ? `<label>Your course handicap, for net scores<input id="st-hcp" type="number" inputmode="numeric" min="-10" max="54" value="${set.hcp ?? ''}"></label>` : ''}${btn('start', 'Play', 'go wide')}
+  <p class="hint">${mapped(c)} of 18 holes are on the map.${mapped(c) < 18 ? ' Scoring works without them.' : ''}${c.newer && !set.key ? ' The free aerial photos were taken before this course was built, so its pictures need the newer photos under Setup.' : ''} ${c.note ? esc(c.note) : ''}</p>${mapped(c) < 18 ? btn('edit', 'Set up the map', '', `data-v="${esc(c.id)}"`) : ''}</section>
   <section class="panel"><h2>Add an old round</h2><p>Only know the totals? Enter those and leave the rest blank.</p>${btn('totals', 'Enter totals')}</section>`;
 }
 const pick = (k, vals, cur, lab = x => x) => `<div class="picks">${vals.map(v => `<button data-act="put" data-k="${k}" data-v="${v}" aria-pressed="${cur === v}">${lab(v)}</button>`).join('')}</div>`;
@@ -118,41 +125,63 @@ function scorePane(h, par) {
   <h2>Penalties</h2><div class="picks pen"><button data-act="pen" data-v="none" aria-pressed="${!!pn && !S.penStrokes(pn)}">None</button><button data-act="pen" data-v="drop" aria-pressed="${!!pn?.drop}">Tee drop${pn?.drop ? ' ×' + pn.drop : ''}</button><button data-act="pen" data-v="ob" aria-pressed="${!!pn?.ob}">Tee OB or lost${pn?.ob ? ' ×' + pn.ob : ''}</button><button data-act="pen" data-v="other" aria-pressed="${!!pn?.other}">Other${pn?.other ? ' ×' + pn.other : ''}</button></div>
   ${bad ? `<p class="alert">${bad}</p>` : ''}
   <details ${h.club || h.putt1 != null || h.note ? 'open' : ''}><summary>More detail</summary>${par > 3 ? `<label>Club off the tee<select data-ch="club"><option value="">Not recorded</option>${CLUBS.slice(0, -1).map(c => `<option ${h.club === c ? 'selected' : ''}>${c}</option>`).join('')}</select></label>` : ''}<label>First putt, metres<input data-ch="putt1" type="number" inputmode="decimal" min="0" max="60" step="0.5" value="${h.putt1 ?? ''}"></label><label>Note<input data-ch="note" maxlength="140" value="${esc(h.note)}"></label></details>
-  <div class="pair">${btn('clear', 'Clear hole', 'sm')}${btn('next', 'Next hole', 'go')}</div>${btn('finish', 'Finish round', 'wide')}</section>`;
+  ${friendRows(par)}<div class="pair">${btn('clear', 'Clear hole', 'sm')}${btn('next', 'Next hole', 'go')}</div>${btn('finish', 'Finish round', 'wide')}</section>`;
+}
+function friendRows(par) {
+  const ps = db.live.players ?? []; if (!ps.length) return '';
+  return `<h2>Friends</h2><div class="friends">${ps.map((p, i) => { const s = p.scores[hole], k = strokes(p.hcp, db.live.si[hole]); return `<div><span>${esc(p.name)}${k > 0 ? `<small>Gets ${k}</small>` : ''}</span><button data-act="fs" data-v="-1" data-k="${i}" aria-label="One less for ${esc(p.name)}">−</button><b>${s ?? '–'}</b><button data-act="fs" data-v="1" data-k="${i}" aria-label="One more for ${esc(p.name)}">+</button></div>`; }).join('')}</div>`;
+}
+function boardTable(r) {
+  if (!r.players?.length) return ''; const b = board(r), net = b.some(x => x.points != null);
+  return `<h3>Group</h3><table class="nums"><tr><th>Player</th><th>Score</th>${net ? '<th>Net</th><th>Points</th>' : ''}<th>Holes</th></tr>${b.sort((x, y) => net ? (y.points ?? -1) - (x.points ?? -1) : x.over - y.over).map(x => `<tr><td>${esc(x.name)}</td><td><b>${x.holes ? x.gross : '–'}</b>${x.holes ? ` (${over(x.over)})` : ''}</td>${net ? `<td>${x.net ?? '–'}</td><td>${x.points ?? '–'}</td>` : ''}<td>${x.holes}</td></tr>`).join('')}</table>${net ? '<p class="hint">Points are Stableford, using each course handicap.</p>' : ''}`;
+}
+function shotList() {
+  const r = db.live, g = geoOf(r.courseId, hole), ls = legs(r, hole, g?.green?.c); if (!ls.length) return '';
+  return `<section class="panel"><h2>Your shots</h2><ol class="shots">${ls.map((l, i) => `<li><button data-act="shotedit" data-v="${i}"><span>${i + 1}. ${esc(l.club ?? 'No club')}<small>${l.left < 12 ? 'On or near the green' : `${D(l.left)} ${u()} left to the hole`}</small></span><b>${D(l.m)}<small>${u()}</small></b></button></li>`).join('')}</ol><p class="hint">Tap a shot to change it.</p></section>`;
 }
 function mapPane(r) {
   const g = geoOf(r.courseId, hole);
   if (!g?.green?.c) return `<section class="panel"><h2>No map for this hole yet</h2><p>Stand on the green and mark it, or place it on the satellite image.</p><p id="gpsline" class="hint">${esc(gpsNote)}</p>${btn('markgreen', 'I am on the green', 'go wide')}${btn('edit', 'Set up the map', 'wide', `data-v="${esc(r.courseId)}"`)}</section>`;
-  return `<div class="stage"><canvas id="map" role="img" aria-label="Map of hole ${hole + 1}"></canvas><div id="dist" class="dist" aria-live="off"></div><div class="tools"><button data-act="mode">${set.map === 'sat' ? '8 bit' : 'Photo'}</button><button data-act="refit">Fit</button></div><div id="haz" class="haz"></div><p class="credit">${set.map === 'sat' && set.key ? 'Imagery: Esri, Maxar, Earthstar Geographics. ' : ''}${g.src === 'osm' ? '© OpenStreetMap contributors' : ''}</p></div>
-  <p id="gpsline" class="hint"></p>${warn(course(r.courseId), hole) ? `<p class="alert">${warn(course(r.courseId), hole)} ${`<button class="link" data-act="edit" data-v="${esc(r.courseId)}">Fix it</button>`}</p>` : ''}<div class="pair">${btn('shot', 'Mark my ball', '')}${btn('pane', 'Enter score', 'go', 'data-v="score"')}</div>`;
+  return `<div class="stage"><canvas id="map" role="img" aria-label="Map of hole ${hole + 1}"></canvas><div id="dist" class="dist" aria-live="off"></div><div class="tools"><button data-act="mode">${set.map === 'sat' ? 'Drawn' : 'Photo'}</button><button data-act="refit">Fit</button><button data-act="layups">Lay up</button></div><p class="credit">${credit(g)}</p></div>
+  <div class="info"><div id="wind" class="wind"></div><div id="haz" class="haz"></div></div><p id="gpsline" class="hint"></p>${warn(course(r.courseId), hole) ? `<p class="alert">${warn(course(r.courseId), hole)} ${`<button class="link" data-act="edit" data-v="${esc(r.courseId)}">Fix it</button>`}</p>` : ''}<div class="pair">${btn('shot', 'My ball is here', '')}${btn('pane', 'Enter score', 'go', 'data-v="score"')}</div><div id="shots">${shotList()}</div>`;
 }
-function from(g) { const p = freshMe(); return p && p.acc <= 60 && g?.green?.c && dist(p, g.green.c) < 1000 ? { p, real: true } : g?.tee ? { p: g.tee, real: false } : null; }
+const credit = g => `${set.map === 'sat' ? set.key ? 'Photo: Esri, Maxar, Earthstar Geographics. ' : 'Photo: State Copyright © CD:NGI. ' : ''}${/osm/.test(g?.src ?? '') ? '© OpenStreetMap contributors' : ''}`;
+function from(g) { const ball = db.live && marksOn(db.live, hole).at(-1); const p = freshMe(); return p && p.acc <= 60 && g?.green?.c && dist(p, g.green.c) < 1000 ? { p, real: true } : ball ? { p: ball.p, real: false, ball: true } : g?.tee ? { p: g.tee, real: false } : null; }
+/** The line of play from a spot to the green, following the bends that are still ahead. */
+function path(g, s) { const c = g.green.c, d = dist(s.p, c); return [s.p, ...(g.line ?? []).slice(1, -1).filter(q => dist(q, c) < d - 20 && dist(q, s.p) > 20), c]; }
 function defaultTarget(g, s) {
-  const d = dist(s.p, g.green.c); if (d < 215) return null; const want = Math.min(200, d - 60), l = !s.real && g.line?.length > 2 ? g.line : [s.p, g.green.c];
-  let left = want; for (let i = 1; i < l.length; i++) { const k = dist(l[i - 1], l[i]); if (k >= left) return along(l[i - 1], l[i], left / k); left -= k; } return along(s.p, g.green.c, want / d);
+  const c = g.green.c, d = dist(s.p, c), drive = T.clubDistances([...db.rounds, db.live], set.clubs).Driver?.m ?? 200; if (d < Math.max(190, drive * .95)) return { ...c };
+  const l = path(g, s); let left = Math.min(drive, d - 60); for (let i = 1; i < l.length; i++) { const k = dist(l[i - 1], l[i]); if (k >= left) return along(l[i - 1], l[i], left / k); left -= k; } return { ...c };
 }
+/** The spot on the line of play that leaves m metres to the middle of the green. */
+function layup(g, s, m) { const l = path(g, s), c = g.green.c; for (let i = l.length - 2; i >= 0; i--) if (dist(l[i], c) >= m) { let a = 0, b = 1; for (let k = 0; k < 30; k++) { const t = (a + b) / 2; dist(along(l[i], l[i + 1], t), c) > m ? a = t : b = t; } return along(l[i], l[i + 1], a); } return null; }
+const LAY = [150, 100, 75, 50];
 function startMap(cv) {
   if (tab === 'edit') { startEditMap(cv); return; }
   const g = geoOf(db.live.courseId, hole), a = from(g);
-  target = a ? defaultTarget(g, a) : null; live.mine = false; map = new HoleMap(cv, { target: p => { target = p; live.mine = true; live(); }, tap: p => { target = p; live.mine = true; live(); }, tileError: () => tileFail() });
-  live(); map.fit(a?.real ? a.p : g.tee ?? g.green.c, g.green.c); gps(true); live();
+  target = a ? defaultTarget(g, a) : null; live.mine = false; map = new HoleMap(cv, { target: p => { target = p; live.mine = true; live(); }, tap: p => { if (moving != null) { const m = marksOn(db.live, hole)[moving]; moving = null; m.p = p; db.live.shots = derive(db.live); keep(); target = null; live.mine = false; refreshShots(); live(); toast('Moved.'); return; } target = p; live.mine = true; live(); }, tileError: () => tileFail() });
+  live(); map.fit(a && dist(a.p, g.green.c) > 40 ? a.p : g.tee ?? g.green.c, g.green.c, 74); gps(true); live(); const id = db.live.courseId; wind(id, g.green.c).then(w => { live.wind = w; live(); }).catch(() => {});
 }
-function tileFail() { if (tileFail.done) return; tileFail.done = true; toast("The satellite photo didn't load. Check your signal and your Esri key.", 1); }
+function tileFail() { if (tileFail.done) return; tileFail.done = true; toast("Some photos didn't load. Check your signal. Distances still work.", 1); }
+let moving = null;
+function refreshShots() { const e = $('#shots'); if (e) e.innerHTML = shotList(); }
 /** Updates numbers on the map without redrawing the whole page. */
 function live() {
   const line = $('#gpsline'), p = freshMe();
-  if (line) line.textContent = gpsNote || (p ? `GPS accurate to about ${Math.round(p.acc)} m${p.acc > 15 ? '. Treat distances as rough.' : ''}` : '');
+  if (line) line.textContent = gpsNote || (p && (p.acc > 15 || tab === 'edit') ? `GPS accurate to about ${Math.round(p.acc)} m${p.acc > 15 ? '. Treat distances as rough.' : ''}` : '');
   if (tab === 'edit') { if (map) map.set(editHole()); return; }
   if (!map || !db.live) return; const g = geoOf(db.live.courseId, hole), a = from(g), box = $('#dist'); if (!g) return;
   if (!a) { box.innerHTML = '<span>Waiting for your position</span>'; map.set({ geo: g, mode: set.map, key: set.key, me: p, acc: p?.acc }); return; }
   // Move on to the next target once you have walked up to, or past, the old one.
   if (a.real && (!live.mine || (target && (dist(a.p, target) < 25 || dist(target, g.green.c) > dist(a.p, g.green.c))))) { target = defaultTarget(g, a); live.mine = false; }
-  const d = greenDistances(a.p, g.green), cd = T.clubDistances([...db.rounds, db.live], set.clubs), td = target && dist(a.p, target), club = T.suggestClub(target ? td : d.c, cd);
-  box.innerHTML = `<small>Back ${D(d.b)}</small><b>${D(d.c)}<i>${u()}</i></b><small>Front ${D(d.f)}</small><span>${a.real ? 'from you' : 'from the tee'}</span>${club ? `<span class="club">${esc(club)}</span>` : ''}`;
+  target ??= defaultTarget(g, a); const at = dist(target, g.green.c) < 8;
+  const d = greenDistances(a.p, g.green), cd = T.clubDistances([...db.rounds, db.live], set.clubs), td = target && dist(a.p, target), w = live.wind && plays(td, bearing(a.p, target), live.wind), club = T.suggestClub(w ? w.m : td, cd);
+  box.innerHTML = `<small>Back ${D(d.b)}</small><b>${D(d.c)}<i>${u()}</i></b><small>Front ${D(d.f)}</small><span>${a.real ? 'from you' : a.ball ? 'from your ball' : 'from the tee'}</span>${club ? `<span class="club">${esc(club)}</span>` : ''}`;
   const hz = hazardsAhead(a.p, g.green.c, g.haz).slice(0, 4);
   $('#haz').innerHTML = hz.map(h => `<span class="${h.kind}">${h.kind === 'water' ? 'Water' : 'Bunker'} ${h.side}<b>${D(h.near)}${h.far - h.near > 2 ? `–${D(h.far)}` : ''}</b></span>`).join('');
   const far = dist(a.p, g.green.c), arcs = Object.entries(cd).filter(([c, v]) => c !== 'Putter' && v.m < far + 10).sort((x, y) => y[1].m - x[1].m).slice(0, 3).map(([name, v]) => ({ name, m: v.m }));
-  map.set({ geo: g, mode: set.map, key: set.key, me: p, acc: p?.acc, start: a.p, target, arcs, labels: target ? [D(td), D(dist(target, g.green.c))] : null, shots: (db.live.marks ?? []).filter(s => s.hole === hole) });
+  map.set({ geo: g, mode: set.map, key: set.key, me: p, acc: p?.acc, start: a.p, target, arcs, labels: [D(td), at ? null : D(dist(target, g.green.c))], shots: marksOn(db.live, hole), legs: legs(db.live, hole).map(l => ({ ...l, label: D(l.m) })) });
+  $('#wind').innerHTML = w ? `<svg viewBox="0 0 24 24" style="transform:rotate(${Math.round(live.wind.from + 180 + map.rot * 180 / Math.PI)}deg)" aria-hidden="true"><path d="M12 21V4M5 11l7-7 7 7"/></svg><span>${Math.round(live.wind.kmh)} km/h ${w.word}<small>${live.wind.kmh < 5 ? 'Little effect' : `Plays about ${D(w.m)}`}</small></span>` : '';
 }
 function cardTable(r, plan) {
   const row = (a, b) => `<table class="card"><tr><th>Hole</th>${r.par.slice(a, b).map((_, i) => `<th>${a + i + 1}</th>`).join('')}<th>${a ? 'In' : 'Out'}</th></tr><tr><td>Par</td>${r.par.slice(a, b).map(p => `<td>${p}</td>`).join('')}<td>${S.sum(r.par.slice(a, b))}</td></tr>${plan ? `<tr class="me"><td>Plan</td>${plan.slice(a, b).map(p => `<td>${p}</td>`).join('')}<td>${S.sum(plan.slice(a, b))}</td></tr>` : ''}<tr class="sc"><td>Score</td>${r.holes.slice(a, b).map((h, i) => `<td class="${h.score == null ? '' : h.score < r.par[a + i] ? 'under' : h.score === r.par[a + i] ? 'even' : h.score > r.par[a + i] + 1 ? 'dbl' : ''}">${h.score ?? ''}</td>`).join('')}<td>${S.sum(r.holes.slice(a, b).map(h => h.score ?? 0)) || ''}</td></tr><tr><td>Putts</td>${r.holes.slice(a, b).map(h => `<td>${h.putts ?? ''}</td>`).join('')}<td>${S.sum(r.holes.slice(a, b).map(h => h.putts ?? 0)) || ''}</td></tr></table>`;
@@ -165,9 +194,12 @@ function roundView() {
   const r = db.rounds.find(x => x.id === openRound); if (!r) { tab = 'stats'; return stats(); } const t = S.roundTotals(r), s = T.summary([r], set.goal);
   const facts = r.kind === 'totals' ? [['Putts', r.totals.putts], ['Greens hit', r.totals.gir], ['Fairways hit', r.totals.fir], ['Penalties', r.totals.pens]] : [['Putts', s.puttN === t.holes ? S.sum(s.H.map(x => x.h.putts)) : null], ['Greens hit', s.girN === t.holes ? s.H.filter(x => S.gir(x.h, x.par)).length : null], ['Fairways hit', s.firN ? `${s.teeDirs.hit} of ${s.firN}` : null], ['Penalties', s.penN === t.holes ? s.penAll : null]];
   return `${title(r.courseName, niceDate(r.date))}<section class="score"><div><span>Score</span><b>${t.score}</b></div><div><span>To par</span><b>${over(t.over)}</b></div><div><span>Holes</span><b>${t.holes}</b></div></section>
-  ${r.kind === 'totals' ? '' : cardTable(r)}<section class="panel"><dl class="facts">${facts.map(([a, b]) => `<div><dt>${a}</dt><dd>${b ?? '–'}</dd></div>`).join('')}</dl></section>
+  ${r.kind === 'totals' ? '' : cardTable(r)}${r.players?.length ? `<section class="panel">${boardTable(r)}</section>` : ''}${tips(advice([r], set.goal), 'From this round')}<section class="panel"><dl class="facts">${facts.map(([a, b]) => `<div><dt>${a}</dt><dd>${b ?? '–'}</dd></div>`).join('')}</dl></section>
+  ${r.marks?.length ? `<section class="panel"><h2>Shots</h2><dl class="facts one">${r.par.map((_, i) => [i, legs(r, i)]).filter(x => x[1].length).map(([i, l]) => `<div><dt>Hole ${i + 1}</dt><dd>${l.map(x => `${esc(x.club ?? 'Shot')} ${D(x.m)}`).join(', ')}</dd></div>`).join('')}</dl></section>` : ''}
   <div class="pair">${btn('tab', 'Back', '', 'data-v="stats"')}${r.kind === 'totals' || db.live ? '' : btn('reopen', 'Edit round', '')}${btn('delround', 'Delete', 'danger')}</div>`;
 }
+
+const tips = (a, t) => a.length ? `<section class="panel"><h2>${t}</h2><ol class="tips">${a.map(x => `<li><b>${x.title}</b><p>${esc(x.why)}</p><p>${x.todo}</p><small>Drill: ${DRILLS[x.drill].name}</small></li>`).join('')}</ol></section>` : '';
 
 // ---------- stats ----------
 function trend(rs) {
@@ -197,16 +229,17 @@ function stats() {
 function range() {
   const f = T.focus(db.rounds, set.goal), ids = f.ready ? forFocus(f) : [], rest = Object.keys(DRILLS).filter(k => !ids.includes(k));
   const one = k => { const d = DRILLS[k], log = db.drills.filter(x => x.drill === k).slice(-5), b = Math.max(...db.drills.filter(x => x.drill === k).map(x => x.score), -1); return `<article class="drill"><h3>${d.name}</h3><small>${T.AREAS[d.area]}</small><ol>${d.how.map(x => `<li>${x}</li>`).join('')}</ol><p>Aim for <b>${d.target}</b> ${d.unit}.${b >= 0 ? ` Your best is <b>${b}</b>.` : ''}</p>${log.length ? `<p class="log">${log.map(x => `<span class="${x.score >= d.target ? 'ok' : ''}">${x.score}</span>`).join('')}</p>` : ''}${btn('drill', 'Record a result', '', `data-v="${k}"`)}</article>`; };
-  return `${title('Practice range')}${f.ready ? `<section class="panel focus"><h2>${f.early ? 'Early sign' : 'Main focus'}</h2><p class="big">${T.AREAS[f.area]}</p><p>${f.why}</p><p>${f.lost > 0 ? `That area costs you about ${f.lost.toFixed(1)} shots per round more than a round of ${set.goal} allows.` : `You are already inside a round of ${set.goal} in every area. This one has the least to spare.`}${f.early ? ' Two more rounds will make this firmer.' : ''}</p></section><section class="panel">${ids.map(one).join('')}</section>` : `<section class="panel"><p>Your focus shows after three fully recorded rounds. You have ${f.have} of ${f.need} holes. Every drill is open until then.</p></section>`}
+  const recent = [...db.rounds].sort(byDate).slice(0, 10);
+  return `${title('Practice range')}${tips(advice(recent, set.goal, 18), 'Your next three fixes').replace('next three', advice(recent, set.goal, 18).length === 3 ? 'next three' : 'next')}${f.ready ? `<section class="panel focus"><h2>${f.early ? 'Early sign' : 'Main focus'}</h2><p class="big">${T.AREAS[f.area]}</p><p>${f.why}</p><p>${f.lost > 0 ? `That area costs you about ${f.lost.toFixed(1)} shots per round more than a round of ${set.goal} allows.` : `You are already inside a round of ${set.goal} in every area. This one has the least to spare.`}${f.early ? ' Two more rounds will make this firmer.' : ''}</p></section><section class="panel">${ids.map(one).join('')}</section>` : `<section class="panel"><p>Your focus shows after three fully recorded rounds. You have ${f.have} of ${f.need} holes. Every drill is open until then.</p></section>`}
   <section class="panel"><details ${f.ready ? '' : 'open'}><summary>${f.ready ? 'All other drills' : 'All drills'}</summary>${rest.map(one).join('')}</details><p class="hint">These are general coaching drills. For a fault that keeps coming back, book a lesson with a professional.</p></section>`;
 }
 
 // ---------- setup ----------
 function setup() {
   return `${title('Setup')}<section class="panel"><h2>Goal</h2><label>Target score, par 72<input type="number" inputmode="numeric" min="60" max="130" data-ch="goal" value="${set.goal}"></label><label>Best score before this app<input type="number" inputmode="numeric" min="55" max="180" data-ch="best" value="${set.best ?? ''}"></label>
-  <label>Distances<select data-ch="units"><option value="m" ${set.units === 'm' ? 'selected' : ''}>Metres</option><option value="yd" ${set.units === 'yd' ? 'selected' : ''}>Yards</option></select></label><label>Look<select data-ch="theme"><option value="night" ${set.theme === 'night' ? 'selected' : ''}>Night golf</option><option value="day" ${set.theme === 'day' ? 'selected' : ''}>Bright sun</option></select></label></section>
+  <label>Distances<select data-ch="units"><option value="m" ${set.units === 'm' ? 'selected' : ''}>Metres</option><option value="yd" ${set.units === 'yd' ? 'selected' : ''}>Yards</option></select></label><label>Look<select data-ch="theme"><option value="day" ${set.theme === 'day' ? 'selected' : ''}>Clubhouse cream</option><option value="night" ${set.theme === 'night' ? 'selected' : ''}>Evening green</option></select></label></section>
   <section class="panel"><h2>Courses</h2>${courses().map(c => `<div class="row static"><span>${esc(c.name)}<small>${mapped(c)} of 18 holes mapped</small></span><span class="two">${btn('edit', 'Map', 'sm', `data-v="${esc(c.id)}"`)}${btn('cardedit', 'Card', 'sm', `data-v="${esc(c.id)}"`)}</span></div>`).join('')}${btn('newcourse', 'Add another course')}</section>
-  <section class="panel"><h2>Satellite photo</h2><p>The photo needs a free Esri key. Create an ArcGIS Location Platform account, make an API key with basemap access, and paste it here. It stays on this phone.</p><label>Esri API key<input data-ch="key" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(set.key)}"></label><a class="link" href="https://location.arcgis.com/sign-up/" target="_blank" rel="noopener">Create a free account</a></section>
+  <section class="panel"><h2>Newer photos</h2><p>The app already shows real aerial photos from South Africa's national mapping office. Add a key from a free Esri account for newer pictures. Zimbali Lakes needs this. Esri gives two million free map tiles a month. The key stays on this phone.</p><label>Esri API key<input data-ch="key" autocomplete="off" autocapitalize="off" spellcheck="false" value="${esc(set.key)}"></label><a class="link" href="https://location.arcgis.com/sign-up/" target="_blank" rel="noopener">Create a free account</a></section>
   <section class="panel"><h2>Club distances</h2><p>Type how far each club usually goes. Three marked shots with a club replace your number.</p><div class="clubs">${CLUBS.slice(0, -1).map(c => `<label>${c}<input type="number" inputmode="numeric" min="5" max="350" data-ch="clubm" data-k="${c}" value="${set.clubs[c] ? D(set.clubs[c]) : ''}"></label>`).join('')}</div></section>
   <section class="panel"><h2>Your data</h2><p>Rounds are stored only on this phone.${set.lastBackup ? ` Last backup: ${niceDate(new Date(set.lastBackup).toISOString().slice(0, 10))}.` : ''}</p><div class="pair">${btn('backup', 'Download backup')}${btn('load', 'Load a file')}</div></section>
   <p class="hint">Map shapes © OpenStreetMap contributors, used under the ODbL. Course cards come from public websites, so check them against the card at the club.</p>`;
@@ -220,14 +253,14 @@ function cardEdit() {
 
 // ---------- map editor ----------
 const TOOLS = [['tee', 'Tee'], ['f', 'Front'], ['c', 'Middle'], ['b', 'Back'], ['bunker', 'Bunker'], ['water', 'Water']];
-const editHole = () => ({ geo: geoOf(editCourse, edit) ?? {}, mode: set.key ? 'sat' : 'pixel', key: set.key, edit: true, me: freshMe(), acc: freshMe()?.acc });
+const editHole = () => ({ geo: geoOf(editCourse, edit) ?? {}, mode: 'sat', key: set.key, edit: true, me: freshMe(), acc: freshMe()?.acc });
 function editor() {
   const c = course(editCourse), g = c.geo?.[edit], w = warn(c, edit);
   return `<header class="hole"><button data-act="ehole" data-v="-1" aria-label="Previous hole">◀</button><div class="mid"><b>${edit + 1}</b><span>${esc(c.name)}<small>Par ${c.par[edit]} · ${mapped(c)} of 18 mapped</small></span></div><button data-act="ehole" data-v="1" aria-label="Next hole">▶</button></header>
   <div class="tray">${TOOLS.map(([k, n]) => `<button data-act="tool" data-v="${k}" aria-pressed="${editTool === k}">${n}</button>`).join('')}</div>
-  <div class="stage"><canvas id="map" role="img" aria-label="Map editor"></canvas><div class="tools"><button data-act="zin" aria-label="Zoom in">+</button><button data-act="zout" aria-label="Zoom out">−</button><button data-act="locate">Me</button></div><p class="credit">${set.key ? 'Imagery: Esri, Maxar, Earthstar Geographics. ' : ''}${g?.src === 'osm' ? '© OpenStreetMap contributors' : ''}</p></div>
+  <div class="stage"><canvas id="map" role="img" aria-label="Map editor"></canvas><div class="tools"><button data-act="zin" aria-label="Zoom in">+</button><button data-act="zout" aria-label="Zoom out">−</button><button data-act="locate">Me</button></div><p class="credit">${credit(g)}</p></div>
   <div class="pair">${btn('osm', 'Find map shapes', 'go')}${btn('here', 'Mark where I stand')}</div><div class="pair">${btn('cleargeo', 'Clear hole', 'sm')}${btn('doneedit', 'Done', 'sm')}</div>
-  <p class="hint" id="gpsline">${esc(gpsNote)}</p><p class="hint">${busy ? esc(busy) : `Tap the map to place the ${({ tee: 'tee', f: 'front of the green', c: 'middle of the green', b: 'back of the green' })[editTool] ?? editTool}.`}${set.key ? '' : ' For a satellite photo, add a key under Setup.'}</p>${w ? `<p class="alert">${w}</p>` : ''}${g?.dup ? '<p class="alert">Two mapped holes share this number. The one closest to the card was used, so check it.</p>' : ''}`;
+  <p class="hint" id="gpsline">${esc(gpsNote)}</p><p class="hint">${busy ? esc(busy) : `Tap the map to place the ${({ tee: 'tee', f: 'front of the green', c: 'middle of the green', b: 'back of the green' })[editTool] ?? editTool}.`}</p>${w ? `<p class="alert">${w}</p>` : ''}${g?.dup ? '<p class="alert">Two mapped holes share this number. The one closest to the card was used, so check it.</p>' : ''}`;
 }
 function startEditMap(cv) {
   const c = course(editCourse), g = c.geo?.[edit]; map = new HoleMap(cv, { tap: p => place(p), tileError: tileFail }); map.set(editHole());
@@ -262,14 +295,33 @@ async function useOSM(x) {
 }
 
 // ---------- actions ----------
+let spot = null;
+const clubGrid = (a, cur, k) => `<div class="holes clubs2">${CLUBS.map(c => `<button data-act="${a}" data-v="${c}" ${k == null ? '' : `data-k="${k}"`} ${c === cur ? 'aria-current="true"' : ''}>${c}</button>`).join('')}</div>`;
+/** Redraws the start form without losing what is typed. */
+function keepForm() { const ids = ['#st-tee', '#st-hole', '#st-date', '#st-hcp'], v = ids.map(i => $(i)?.value), y = scrollY; render(); ids.forEach((i, k) => { if ($(i) && v[k] != null) $(i).value = v[k]; }); scrollTo(0, y); }
+async function photos(c) { if (c.newer || set.saved?.[c.id] || !navigator.serviceWorker?.controller || !navigator.onLine) return; const g = Object.values(c.geo ?? {}).filter(x => x.tee && x.green?.c); if (g.length && await savePhotos(g)) { (set.saved ??= {})[c.id] = Date.now(); keep(); toast('Photos for this course are saved for holes with no signal.'); } }
 const H = () => db.live.holes[hole];
 const act = {
   tab(v) { tab = v; if (v === 'play' && db.live) hole = db.live.at ?? 0; render(); },
   begin() { const b = +$('#w-best').value, g = +$('#w-goal').value; set.best = b >= 55 ? b : null; set.goal = g >= 60 && g <= 130 ? g : 89; set.units = $('#w-units').value; set.started = true; keep(); navigator.storage?.persist?.(); render(); },
   newgoal() { set.goal = T.best(db.rounds, set.best) - 2; keep(); render(); },
-  start() { const c = course(startForm.c), t = c.tees[+$('#st-tee').value]; hole = +$('#st-hole').value; db.live = { id: uid(), date: $('#st-date').value || today(), courseId: c.id, courseName: c.name, tee: t.name, cr: t.cr ?? null, slope: t.slope ?? null, par: [...c.par], si: [...c.si], len: [...t.len], holes: Array.from({ length: 18 }, S.blankHole), shots: [], marks: [], at: hole }; pane = geoOf(c.id, hole)?.green?.c ? 'map' : 'score'; keep(); render(); },
+  start() { const c = course(startForm.c), t = c.tees[+$('#st-tee').value]; hole = +$('#st-hole').value; set.hcp = $('#st-hcp') && $('#st-hcp').value !== '' ? Math.round(+$('#st-hcp').value) : set.hcp; db.live = { players: db.friends.filter(f => startForm.f.has(f.name)).map(f => newPlayer(f.name, f.hcp)), hcp: set.hcp, id: uid(), date: $('#st-date').value || today(), courseId: c.id, courseName: c.name, tee: t.name, cr: t.cr ?? null, slope: t.slope ?? null, par: [...c.par], si: [...c.si], len: [...t.len], holes: Array.from({ length: 18 }, S.blankHole), shots: [], marks: [], at: hole }; pane = geoOf(c.id, hole)?.green?.c ? 'map' : 'score'; keep(); render(); photos(c); },
+  pickfriend(v) { const n = db.friends[+v].name; startForm.f.has(n) ? startForm.f.delete(n) : startForm.f.add(n); keepForm(); },
+  newfriend() { dialog(`<h2>Add a friend</h2><label>Name<input id="f-n" maxlength="30" autocomplete="off"></label><label>Course handicap, if you want net scores<input id="f-h" type="number" inputmode="numeric" min="-10" max="54"></label>${btn('savefriend', 'Add', 'go wide')}${btn('close', 'Cancel', 'wide')}`); },
+  savefriend() {
+    const n = $('#f-n').value.trim(), h = $('#f-h').value.trim(), k = h === '' ? null : +h; if (!n) { toast('Type a name first.', 1); return; } if (k != null && !(Number.isInteger(k) && k >= -10 && k <= 54)) { toast('The handicap has to be a whole number up to 54.', 1); return; }
+    const old = db.friends.find(f => f.name.toLowerCase() === n.toLowerCase()), f = old ?? { name: n, hcp: k }; if (old) { if (k != null) old.hcp = k; } else db.friends.push(f);
+    if (db.live) { const ps = db.live.players ??= []; if (ps.some(p => p.name === f.name)) { toast(`${f.name} is already in this round.`); return; } if (ps.length >= 7) { toast('That is the most friends one round can hold.', 1); return; } ps.push(newPlayer(f.name, f.hcp)); keep(); close(); render(); return; }
+    (startForm.f ??= new Set()).add(f.name); keep(); close(); keepForm();
+  },
+  fs(v, e) { const p = db.live.players[+e.dataset.k], s = p.scores[hole]; p.scores[hole] = s == null ? db.live.par[hole] : Math.max(1, Math.min(30, s + +v)); soft(); },
+  layups() {
+    const g = geoOf(db.live.courseId, hole), a = from(g); if (!a) { toast('Waiting for your position.'); return; } const d = dist(a.p, g.green.c), c = LAY.filter(m => d > (set.units === 'yd' ? m * YD : m) + 30);
+    dialog(`<h2>Where to next?</h2><p>${c.length ? 'Pick how far you want left to the hole. You can also drag the ring on the map.' : 'You are close enough to go for the green.'}</p><div class="chips">${c.map(m => `<button data-act="lay" data-v="${m}">${m} ${u()} left</button>`).join('')}</div>${btn('lay', 'Straight at the green', 'go wide', 'data-v="0"')}${btn('close', 'Cancel', 'wide')}`);
+  },
+  lay(v) { close(); const g = geoOf(db.live.courseId, hole), a = from(g); if (!a) return; target = +v ? layup(g, a, set.units === 'yd' ? +v * YD : +v) ?? target : { ...g.green.c }; live.mine = true; live(); },
   pane(v) { pane = v; render(); scrollTo(0, 0); },
-  hole(v) { hole = (hole + +v + 18) % 18; db.live.at = hole; keep(); render(); scrollTo(0, 0); },
+  hole(v) { moving = null; hole = (hole + +v + 18) % 18; db.live.at = hole; keep(); render(); scrollTo(0, 0); },
   next() { if (H().score == null) { toast('Enter a score first.'); return; } const r = db.live; if (r.holes.every(h => h.score != null)) { act.finish(); return; } pane = geoOf(r.courseId, (hole + 1) % 18)?.green?.c ? 'map' : 'score'; act.hole(1); },
   put(v, e) { const k = e.dataset.k, h = H(), x = ['score', 'putts', 'around', 'sand'].includes(k) ? +v : v; h[k] = h[k] === x ? null : x; if (k === 'around' && (h.around == null || h.sand > h.around || h.around === 0)) h.sand = h.around === 0 ? 0 : null; if (k === 'score' || k === 'putts') h.gir = null; soft(); },
   bump(v) { const h = H(); h.score = Math.max(1, Math.min(30, (h.score ?? db.live.par[hole]) + +v)); h.gir = null; soft(); },
@@ -277,14 +329,14 @@ const act = {
   gir() { const h = H(); h.gir = !S.gir(h, db.live.par[hole]); soft(); },
   pen(v) { const h = H(); if (v === 'none') h.pen = h.pen && !S.penStrokes(h.pen) ? null : { drop: 0, ob: 0, other: 0 }; else { h.pen ??= { drop: 0, ob: 0, other: 0 }; h.pen[v] = (h.pen[v] + 1) % 5; } soft(); },
   clear() { db.live.holes[hole] = S.blankHole(); soft(); },
-  card() { const r = db.live; dialog(`<h2>${esc(r.courseName)}</h2><p>${esc(r.tee)} tees</p>${cardTable(r, S.personalPar(r.par, r.si, S.targetFor(S.sum(r.par), set.goal)))}<div class="holes">${r.par.map((_, i) => `<button data-act="jump" data-v="${i}" ${i === hole ? 'aria-current="true"' : ''}>${i + 1}</button>`).join('')}</div>${btn('close', 'Close', 'wide')}`); },
+  card() { const r = db.live; dialog(`<h2>${esc(r.courseName)}</h2><p>${esc(r.tee)} tees</p>${cardTable(r, S.personalPar(r.par, r.si, S.targetFor(S.sum(r.par), set.goal)))}<div class="holes">${r.par.map((_, i) => `<button data-act="jump" data-v="${i}" ${i === hole ? 'aria-current="true"' : ''}>${i + 1}</button>`).join('')}</div>${boardTable(r)}${btn('newfriend', 'Add a friend', 'wide')}${btn('close', 'Close', 'wide')}`); },
   jump(v) { close(); hole = +v; db.live.at = hole; keep(); render(); },
   finish() {
     const r = db.live, t = S.roundTotals(r), bad = r.holes.map((h, i) => S.check(h) ? i + 1 : 0).filter(Boolean);
     if (!t.holes) { dialog(`<h2>No scores yet</h2><p>Leave this round?</p>${btn('discard', 'Delete this round', 'danger wide')}${btn('close', 'Keep playing', 'go wide')}`); return; }
-    dialog(`<h2>${t.score} (${over(t.over)})</h2><p>${t.full ? 'All 18 holes are in.' : `${t.holes} holes are in. Only full rounds count toward your best score and trophies.`}</p>${bad.length ? `<p class="alert">Check hole${bad.length > 1 ? 's' : ''} ${bad.join(', ')}. The numbers don't add up.</p>` : ''}${btn('savefinal', 'Save round', 'go wide')}${btn('close', 'Keep playing', 'wide')}${btn('askdiscard', 'Delete this round', 'danger wide')}`);
+    dialog(`<h2>${t.score} (${over(t.over)})</h2><p>${t.full ? 'All 18 holes are in.' : `${t.holes} holes are in. Only full rounds count toward your best score and patches.`}</p>${bad.length ? `<p class="alert">Check hole${bad.length > 1 ? 's' : ''} ${bad.join(', ')}. The numbers don't add up.</p>` : ''}${boardTable(r)}${btn('savefinal', 'Save round', 'go wide')}${btn('close', 'Keep playing', 'wide')}${btn('askdiscard', 'Delete this round', 'danger wide')}`);
   },
-  savefinal() { const r = db.live, was = T.milestones(db.rounds, set.goal).filter(m => m.done).map(m => m.id), b = T.best(db.rounds, set.best); delete r.at; delete r.marks; delete r.cardTotal; db.rounds.push(r); db.live = null; keep(); close(); openRound = r.id; tab = 'round'; render(); const won = T.milestones(db.rounds, set.goal).filter(m => m.done && !was.includes(m.id)), nb = T.best(db.rounds, set.best); if (won.length || (b != null && nb < b)) dialog(`<div class="party"><i class="cup" aria-hidden="true"></i><h2>${nb < (b ?? 0) ? 'New best: ' + nb : 'Trophy won'}</h2>${won.map(w => `<p>${w.name}</p>`).join('')}${btn('close', 'Nice', 'go wide')}</div>`); },
+  savefinal() { const r = db.live, was = T.milestones(db.rounds, set.goal).filter(m => m.done).map(m => m.id), b = T.best(db.rounds, set.best); delete r.at; delete r.cardTotal; db.rounds.push(r); db.live = null; keep(); close(); openRound = r.id; tab = 'round'; render(); const won = T.milestones(db.rounds, set.goal).filter(m => m.done && !was.includes(m.id)), nb = T.best(db.rounds, set.best); if (won.length || (b != null && nb < b)) dialog(`<div class="party">${patch(won.at(-1)?.id ?? 'goal', true, won.length ? set.goal : nb)}<h2>${nb < (b ?? 0) ? 'New best: ' + nb : 'Patch won'}</h2>${won.map(w => `<p>${w.name}</p>`).join('')}${btn('close', 'Nice', 'go wide')}</div>`); },
   askdiscard() { dialog(`<h2>Delete this round?</h2><p>Its scores can't be brought back.</p>${btn('discard', 'Delete it', 'danger wide')}${btn('close', 'Keep it', 'go wide')}`); },
   discard() { db.live = null; keep(); close(); tab = 'home'; render(); },
   close, round(v) { openRound = v; tab = 'round'; render(); },
@@ -293,14 +345,26 @@ const act = {
   delyes() { const i = db.rounds.findIndex(x => x.id === openRound); if (i >= 0) db.rounds.splice(i, 1); keep(); close(); tab = 'stats'; render(); },
   totals() { dialog(`<h2>Old round</h2><label>Course<select id="t-c">${courses().map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('')}</select></label><label>Date<input type="date" id="t-d" value="${today()}" max="${today()}"></label><label>Total score<input id="t-s" type="number" inputmode="numeric"></label><label>Putts<input id="t-p" type="number" inputmode="numeric"></label><label>Greens hit<input id="t-g" type="number" inputmode="numeric"></label><label>Fairways hit<input id="t-f" type="number" inputmode="numeric"></label><label>Penalties<input id="t-x" type="number" inputmode="numeric"></label>${btn('savetotals', 'Save', 'go wide')}${btn('close', 'Cancel', 'wide')}`); },
   savetotals() { const n = (id, lo, hi) => { const v = $(id).value.trim(); return v === '' ? null : Number.isInteger(+v) && +v >= lo && +v <= hi ? +v : NaN; }, s = n('#t-s', 54, 200), o = [n('#t-p', 0, 80), n('#t-g', 0, 18), n('#t-f', 0, 18), n('#t-x', 0, 40)], c = course($('#t-c').value); if (!s || o.some(Number.isNaN) || !$('#t-d').value) { toast('Check the numbers. The total score is for 18 holes.', 1); return; } db.rounds.push({ id: uid(), kind: 'totals', date: $('#t-d').value, courseId: c.id, courseName: c.name, parTotal: S.sum(c.par), totals: { score: s, putts: o[0], gir: o[1], fir: o[2], pens: o[3] } }); keep(); close(); tab = 'stats'; render(); },
-  mode() { if (set.map === 'pixel' && !set.key) { toast('Add your free Esri key under Setup to see the photo.'); return; } set.map = set.map === 'sat' ? 'pixel' : 'sat'; keep(); render(); },
+  mode() { set.map = set.map === 'sat' ? 'pixel' : 'sat'; keep(); render(); },
   refit() { const g = geoOf(db.live.courseId, hole), a = from(g); if (a) map.fit(a.p, g.green.c); },
   markgreen() { gps(true); const p = freshMe(); if (!p) { toast('Waiting for your position. Try again in a few seconds.'); return; } if (p.acc > 15) { toast(`GPS is only accurate to ${Math.round(p.acc)} m. Wait a moment and try again.`, 1); return; } setGeo(db.live.courseId, hole, g => { g.green = { c: { lat: p.lat, lon: p.lon } }; }); render(); },
   shot() {
-    const p = freshMe(); if (!p || p.acc > 15) { toast(p ? `GPS is only accurate to ${Math.round(p.acc)} m. Wait a moment.` : 'Waiting for your position.', 1); return; }
-    dialog(`<h2>Which club are you hitting?</h2><p>Stand at your ball. Mark it again at the next spot to record the distance.</p><div class="holes clubs2">${CLUBS.map(c => `<button data-act="mark" data-v="${c}">${c}</button>`).join('')}</div>${btn('mark', 'Ball is here, no shot', 'wide', 'data-v=""')}${btn('close', 'Cancel', 'wide')}`);
+    const g = geoOf(db.live.courseId, hole), p = freshMe(), here = p && dist(p, g.green.c) < 1000; spot = null;
+    if (here && p.acc > 15) { toast(`GPS is only accurate to ${Math.round(p.acc)} m. Wait a moment, or move the target to your ball.`, 1); dialog(`<h2>Where is your ball?</h2>${btn('ballat', 'At the target on the map', 'go wide', 'data-v="target"')}${btn('close', 'Cancel', 'wide')}`); return; }
+    dialog(`<h2>Where is your ball?</h2>${here ? btn('ballat', 'Where I am standing', 'go wide', 'data-v="me"') : '<p>You are not on this hole, so the target marks the spot. Drag it first if you need to.</p>'}${btn('ballat', 'At the target on the map', here ? 'wide' : 'go wide', 'data-v="target"')}${btn('close', 'Cancel', 'wide')}`);
   },
-  mark(v) { const p = freshMe(), r = db.live; close(); if (!p || p.acc > 15) { toast('GPS got weaker. Try again in a moment.', 1); return; } const prev = (r.marks ??= []).filter(x => x.hole === hole).at(-1), here = { hole, club: v, p: { lat: p.lat, lon: p.lon } }; if (prev?.club) { const m = Math.round(dist(prev.p, here.p)); if (prev.club !== 'Putter' && m >= 5) (r.shots ??= []).push({ club: prev.club, m, hole }); toast(`${prev.club}: ${D(m)} ${u()}`); } r.marks.push(here); keep(); live(); },
+  ballat(v) {
+    const g = geoOf(db.live.courseId, hole), p = freshMe(); spot = v === 'me' ? p && { lat: p.lat, lon: p.lon } : target && { lat: target.lat, lon: target.lon }; if (!spot) { toast('Waiting for your position.', 1); return; }
+    const on = marksOn(db.live, hole), start = on.at(-1)?.p ?? g.tee; if (!start) { act.mark(''); return; }
+    const m = dist(start, spot); if (!on.length && v === 'me' && m < 15) { (db.live.marks ??= []).push({ hole, club: null, p: spot }); keep(); close(); live(); toast('Tee spot saved. Tap again where your ball lands.'); return; }
+    if (on.length && m < 2) { close(); toast('Your ball is already marked here.'); return; }
+    dialog(`<h2>That shot went ${D(m)} ${u()}</h2><p>${D(dist(spot, g.green.c))} ${u()} left to the hole. Which club did you hit?</p>${clubGrid('mark', on.at(-1)?.club)}${btn('mark', 'Skip the club', 'wide', 'data-v=""')}${btn('close', 'Cancel', 'wide')}`);
+  },
+  mark(v) { if (!spot) { close(); return; } land(db.live, hole, spot, v || null, geoOf(db.live.courseId, hole)?.tee); spot = null; target = null; live.mine = false; keep(); close(); refreshShots(); live(); const g = geoOf(db.live.courseId, hole), a = from(g); if (a && dist(a.p, g.green.c) > 40) map?.fit(a.p, g.green.c, 74); },
+  shotedit(v) { const l = legs(db.live, hole)[+v]; dialog(`<h2>Shot ${+v + 1}: ${D(l.m)} ${u()}</h2>${clubGrid('shotclub', l.club, v)}${btn('shotmove', 'Move where it landed', 'wide', `data-v="${v}"`)}${btn('shotdrop', 'Delete this shot', 'danger wide', `data-v="${v}"`)}${btn('close', 'Done', 'go wide')}`); },
+  shotclub(v, e) { const r = db.live; marksOn(r, hole)[+e.dataset.k].club = v; r.shots = derive(r); keep(); close(); refreshShots(); live(); },
+  shotmove(v) { moving = +v + 1; close(); scrollTo(0, 0); toast('Tap the map where the ball landed.'); },
+  shotdrop(v) { drop(db.live, hole, +v); target = null; live.mine = false; keep(); close(); refreshShots(); live(); },
   drill(v) { const d = DRILLS[v]; dialog(`<h2>${d.name}</h2><label>Result, ${d.unit}<input id="d-s" type="number" inputmode="numeric" min="0" max="${d.max}"></label>${btn('savedrill', 'Save', 'go wide', `data-v="${v}"`)}${btn('close', 'Cancel', 'wide')}`); },
   savedrill(v) { const t = $('#d-s').value.trim(), s = +t; if (t === '' || !Number.isInteger(s) || s < 0 || s > DRILLS[v].max) { toast(`Enter a number from 0 to ${DRILLS[v].max}.`, 1); return; } db.drills.push({ id: uid(), drill: v, date: today(), score: s }); keep(); close(); render(); },
   async backup() { const name = `break90-backup-${today()}.json`, f = new File([backup()], name, { type: 'application/json' }); try { if (navigator.canShare?.({ files: [f] })) await navigator.share({ files: [f] }); else { const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); } set.lastBackup = Date.now(); keep(); render(); } catch (e) { if (e.name !== 'AbortError') toast("The backup didn't save. Try again.", 1); } },
@@ -326,7 +390,7 @@ const change = {
   startcourse(v) { startForm.c = v; render(); }, statcourse(v) { statCourse = v; const y = scrollY; render(); scrollTo(0, y); },
   club(v) { H().club = v || null; keep(); }, putt1(v) { H().putt1 = v === '' || !(+v >= 0) ? null : +v; keep(); }, note(v) { H().note = v; keep(); },
   goal(v) { if (+v >= 60 && +v <= 130) { set.goal = Math.round(+v); keep(); } else { toast('Pick a target from 60 to 130.', 1); render(); } }, best(v) { set.best = +v >= 55 ? Math.round(+v) : null; keep(); }, units(v) { set.units = v; keep(); soft(); }, theme(v) { set.theme = v; keep(); soft(); },
-  key(v) { set.key = v.trim(); if (set.key) set.map = 'sat'; else set.map = 'pixel'; tileFail.done = false; keep(); toast(set.key ? 'Key saved on this phone.' : 'Key removed.'); },
+  key(v) { set.key = v.trim(); if (set.key) set.map = 'sat'; tileFail.done = false; keep(); toast(set.key ? 'Key saved on this phone.' : 'Key removed.'); },
   clubm(v, e) { const m = +v; if (m > 0) set.clubs[e.dataset.k] = set.units === 'yd' ? m * YD : m; else delete set.clubs[e.dataset.k]; keep(); },
   cname(v) { if (v.trim()) { own(editCourse).name = v.trim(); keep(); } }, ctee(v) { cardEdit.t = +v; render(); },
   cr(v) { cardCopy().tees[cardEdit.t].cr = +v || null; keep(); }, slope(v) { const n = +v; if (v !== '' && (n < 55 || n > 155)) { toast('Slope runs from 55 to 155.', 1); render(); return; } cardCopy().tees[cardEdit.t].slope = n || null; keep(); },
@@ -338,4 +402,8 @@ document.addEventListener('click', e => { const b = e.target.closest('[data-act]
 document.addEventListener('change', e => { const k = e.target.dataset.ch; if (k) change[k](e.target.value, e.target); });
 if (db.live) hole = db.live.at ?? 0;
 render();
-if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+  const had = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (!had) return; if (db.live || $('#dlg').open || tab !== 'home') toast('The app was updated. Close it and open it again to see the changes.'); else location.reload(); });
+}

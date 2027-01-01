@@ -1,13 +1,25 @@
 import { dist, bearing, local } from './geo.js';
-const R = Math.PI / 180, PX = 4;
+const R = Math.PI / 180;
 const merc = p => ({ x: (p.lon + 180) / 360, y: (1 - Math.log(Math.tan(Math.PI / 4 + p.lat * R / 2)) / Math.PI) / 2 });
 const unmerc = m => ({ lon: m.x * 360 - 180, lat: (2 * Math.atan(Math.exp((1 - 2 * m.y) * Math.PI)) - Math.PI / 2) / R });
 const TILE = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/';
-const C = { rough: '#1f5a32', tuft: '#2a6d3c', tuft2: '#184a29', fair: '#4b9a45', fair2: '#56a84d', green: '#8ccf5a', fringe: '#3f8a3e', sand: '#ecd08f', water: '#3b7dd8', wave: '#6aa5ec' };
+const NGI = 'https://aerial.openstreetmap.org.za/ngi-aerial/';
+/** With a key the newer Esri photo is used, otherwise South Africa's national aerial photo. */
+const src = (key, z, x, y) => key ? `${TILE}${z}/${y}/${x}?token=${encodeURIComponent(key)}` : `${NGI}${z}/${x}/${y}.jpg`;
+/** Loads the photos for a whole course once, so that holes with no signal still show them. */
+export async function savePhotos(holes, step) {
+  const want = new Set();
+  for (const z of [17, 18]) for (const h of holes) { const n = 2 ** z, ps = [h.tee, h.green.c, ...(h.line ?? [])].map(merc), pad = 45 / 4e7 / .87; for (let x = Math.floor((Math.min(...ps.map(p => p.x)) - pad) * n); x <= (Math.max(...ps.map(p => p.x)) + pad) * n; x++) for (let y = Math.floor((Math.min(...ps.map(p => p.y)) - pad) * n); y <= (Math.max(...ps.map(p => p.y)) + pad) * n; y++) want.add(src('', z, x, y)); }
+  const list = [...want]; let ok = 0, done = 0;
+  await Promise.all([0, 1, 2].map(async () => { while (list.length) { const u = list.pop(); await new Promise(r => { const i = new Image(); i.onload = () => { ok++; r(); }; i.onerror = () => { forget(u); r(); }; i.src = u; }); step?.(++done, want.size); } }));
+  return ok === want.size;
+}
+const forget = u => globalThis.caches?.open('photos-1').then(c => c.delete(u)).catch(() => {});
+const C = { ink: '#1c3b2b', rough: '#7fae7d', tuft: '#659867', fair: '#a8cf82', fair2: '#bcdb95', green: '#d9ecae', fringe: '#8fbf74', sand: '#f6e6bd', water: '#a9cfe0', wave: '#fffaf0', cream: '#fffaf0', gold: '#f2c14e', red: '#b8402f' };
 
 export class HoleMap {
   constructor(cv, on) {
-    this.cv = cv; this.on = on; this.c = { x: 0, y: 0 }; this.scale = 1; this.rot = 0; this.hole = null; this.ptr = new Map(); this.tiles = new Map(); this.low = document.createElement('canvas');
+    this.cv = cv; this.on = on; this.c = { x: 0, y: 0 }; this.scale = 1; this.rot = 0; this.hole = null; this.ptr = new Map(); this.tiles = new Map();
     this.ro = new ResizeObserver(() => this.size()); this.ro.observe(cv); this.size();
     cv.addEventListener('pointerdown', e => this.down(e)); cv.addEventListener('pointermove', e => this.move(e));
     for (const k of ['pointerup', 'pointercancel']) cv.addEventListener(k, e => this.up(e));
@@ -30,63 +42,68 @@ export class HoleMap {
   pos(e) { const r = this.cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
   down(e) {
     this.cv.setPointerCapture(e.pointerId); const p = this.pos(e); this.ptr.set(e.pointerId, p); this.moved = this.ptr.size > 1; this.start = p;
-    const t = this.hole?.target && this.to(this.hole.target); this.drag = this.ptr.size === 1 && t && Math.hypot(t.x - p.x, t.y - p.y) < 36;
+    const t = this.hole?.target && this.to(this.hole.target); this.drag = this.ptr.size === 1 && t && Math.hypot(t.x - p.x, t.y - p.y) < 46; if (this.drag) this.grab = { x: t.x - p.x, y: t.y - p.y };
   }
   move(e) {
     if (!this.ptr.has(e.pointerId)) return; const p = this.pos(e), o = this.ptr.get(e.pointerId);
     if (Math.hypot(p.x - this.start.x, p.y - this.start.y) > 7) this.moved = true;
     if (this.ptr.size === 2) { const [q] = [...this.ptr].filter(([k]) => k !== e.pointerId).map(x => x[1]); this.ptr.set(e.pointerId, p); this.zoom(Math.hypot(p.x - q.x, p.y - q.y) / Math.max(1, Math.hypot(o.x - q.x, o.y - q.y)), (p.x + q.x) / 2, (p.y + q.y) / 2); return; }
     this.ptr.set(e.pointerId, p); if (!this.moved) return;
-    if (this.drag) this.on.target?.(this.from(p.x, p.y - 26));
+    if (this.drag) this.on.target?.(this.from(p.x + this.grab.x, p.y + this.grab.y));
     else { const a = merc(this.from(o.x, o.y)), b = merc(this.from(p.x, p.y)); this.c.x += a.x - b.x; this.c.y += a.y - b.y; this.draw(); }
   }
   up(e) { const p = this.pos(e); if (e.type === 'pointerup' && !this.moved && this.ptr.size === 1) this.on.tap?.(this.from(p.x, p.y)); this.ptr.delete(e.pointerId); this.drag = false; if (this.ptr.size) this.start = [...this.ptr.values()][0]; }
   set(h) { this.hole = h; this.draw(); }
   draw() { if (this.raf) return; this.raf = requestAnimationFrame(() => { this.raf = 0; if (!this.dead) this.paint(); }); }
   path(g, pts, k, close = true) { g.beginPath(); pts.forEach((p, i) => { const s = this.to(p); g[i ? 'lineTo' : 'moveTo'](s.x / k, s.y / k); }); if (close) g.closePath(); }
-  terrain() {
-    const g = this.low.getContext('2d'), w = Math.ceil(this.w / PX), h = Math.ceil(this.h / PX), H = this.hole; if (this.low.width !== w || this.low.height !== h) { this.low.width = w; this.low.height = h; }
-    g.fillStyle = C.rough; g.fillRect(0, 0, w, h); const ppm = this.ppm() / PX;
-    const step = 14, o = this.to(unmerc({ x: Math.round(this.c.x * 1e4) / 1e4, y: Math.round(this.c.y * 1e4) / 1e4 })), ox = Math.round(o.x / PX), oy = Math.round(o.y / PX);
-    for (let y = -2; y < h / step + 2; y++) for (let x = -2; x < w / step + 2; x++) { const X = x - Math.floor(ox / step), Y = y - Math.floor(oy / step), r = ((X * 73856093) ^ (Y * 19349663)) >>> 0; g.fillStyle = r & 1 ? C.tuft : C.tuft2; const px = x * step + (((ox % step) + step) % step) + r % 9, py = y * step + (((oy % step) + step) % step) + (r >> 4) % 9; g.fillRect(px, py, 1, 2); g.fillRect(px + 2, py, 1, 2); g.fillRect(px + 1, py + 1, 1, 1); }
-    if (!H?.geo) return; const G = H.geo;
-    const fill = (pts, c) => { this.path(g, pts, PX); g.fillStyle = c; g.fill(); };
-    if (G.fair?.length) G.fair.forEach(f => { fill(f, C.fair); g.save(); this.path(g, f, PX); g.clip(); g.fillStyle = C.fair2; for (let y = 0; y < h; y += 12) g.fillRect(0, y, w, 6); g.restore(); });
-    else if (G.tee && G.green?.c && dist(G.tee, G.green.c) > 210) { this.path(g, G.line?.length > 1 ? G.line : [G.tee, G.green.c], PX, false); g.lineCap = g.lineJoin = 'round'; g.setLineDash([]); g.strokeStyle = C.fair; g.lineWidth = Math.max(3, 24 * ppm); g.stroke(); }
-    for (const z of G.haz ?? []) if (z.poly) { fill(z.poly, z.kind === 'water' ? C.water : C.sand); if (z.kind === 'water') { g.save(); this.path(g, z.poly, PX); g.clip(); g.fillStyle = C.wave; for (let y = 2; y < h; y += 6) for (let x = (y % 12) / 2; x < w; x += 9) g.fillRect(x | 0, y, 3, 1); g.restore(); } } else if (z.p) { const s = this.to(z.p); g.fillStyle = z.kind === 'water' ? C.water : C.sand; g.fillRect(s.x / PX - 2 | 0, s.y / PX - 1 | 0, 5, 3); }
-    if (G.green?.c) {
-      if (G.green.poly) { this.path(g, G.green.poly, PX); g.strokeStyle = C.fringe; g.lineWidth = 3; g.stroke(); fill(G.green.poly, C.green); }
-      else { const s = this.to(G.green.c), r = Math.max(3, (G.green.f && G.green.b ? dist(G.green.f, G.green.b) / 2 : 12) * ppm); g.fillStyle = C.fringe; g.beginPath(); g.arc(s.x / PX, s.y / PX, r + 1.5, 0, 7); g.fill(); g.fillStyle = C.green; g.beginPath(); g.arc(s.x / PX, s.y / PX, r, 0, 7); g.fill(); }
+  /** The drawn hole, in the style of a printed yardage book. */
+  terrain(g) {
+    const H = this.hole, w = this.w, h = this.h, ppm = this.ppm(); g.fillStyle = C.rough; g.fillRect(0, 0, w, h); g.lineCap = g.lineJoin = 'round';
+    const step = 58, o = this.to(unmerc({ x: Math.round(this.c.x * 1e4) / 1e4, y: Math.round(this.c.y * 1e4) / 1e4 })), mod = (a, b) => ((a % b) + b) % b;
+    g.strokeStyle = C.tuft; g.lineWidth = 2; g.beginPath();
+    for (let y = -1; y < h / step + 1; y++) for (let x = -1; x < w / step + 1; x++) { const r = (((x - Math.floor(o.x / step)) * 73856093) ^ ((y - Math.floor(o.y / step)) * 19349663)) >>> 0, a = x * step + mod(o.x, step) + r % 36, b = y * step + mod(o.y, step) + (r >> 5) % 36; g.moveTo(a - 5, b - 5); g.lineTo(a - 2, b); g.moveTo(a, b - 8); g.lineTo(a, b); g.moveTo(a + 5, b - 5); g.lineTo(a + 2, b); }
+    g.stroke(); const G = H?.geo; if (!G) return;
+    const shape = (pts, fill, lw = 2.5) => { this.path(g, pts, 1); g.fillStyle = fill; g.fill(); g.strokeStyle = C.ink; g.lineWidth = lw; g.stroke(); };
+    const clip = (pts, fn) => { g.save(); this.path(g, pts, 1); g.clip(); fn(); g.restore(); };
+    if (G.fair?.length) G.fair.forEach(f => { shape(f, C.fair); clip(f, () => { g.strokeStyle = C.fair2; g.lineWidth = 13; g.beginPath(); for (let d = -h; d < w; d += 30) { g.moveTo(d, h); g.lineTo(d + h, 0); } g.stroke(); }); this.path(g, f, 1); g.strokeStyle = C.ink; g.lineWidth = 2.5; g.stroke(); });
+    else if (G.tee && G.green?.c && dist(G.tee, G.green.c) > 210) for (const [c, lw] of [[C.ink, 5], [C.fair, 0]]) { this.path(g, G.line?.length > 1 ? G.line : [G.tee, G.green.c], 1, false); g.strokeStyle = c; g.lineWidth = Math.max(10, 24 * ppm) + lw; g.stroke(); }
+    for (const z of G.haz ?? []) {
+      if (!z.poly) { const s = this.to(z.p); g.fillStyle = z.kind === 'water' ? C.water : C.sand; g.strokeStyle = C.ink; g.lineWidth = 2; g.beginPath(); g.ellipse(s.x, s.y, 11, 7, 0, 0, 7); g.fill(); g.stroke(); continue; }
+      shape(z.poly, z.kind === 'water' ? C.water : C.sand, 2);
+      if (z.kind === 'water') clip(z.poly, () => { g.strokeStyle = C.wave; g.lineWidth = 2; g.beginPath(); for (let y = 6; y < h; y += 15) for (let x = (y % 2) * 12; x < w; x += 32) { g.moveTo(x, y); g.quadraticCurveTo(x + 5, y - 5, x + 10, y); g.quadraticCurveTo(x + 15, y + 5, x + 20, y); } g.stroke(); });
     }
-    if (G.tee) { const s = this.to(G.tee); g.fillStyle = C.fair2; g.fillRect(s.x / PX - 3 | 0, s.y / PX - 2 | 0, 7, 5); }
+    if (G.green?.c) { if (G.green.poly) { this.path(g, G.green.poly, 1); g.strokeStyle = C.ink; g.lineWidth = 12; g.stroke(); g.strokeStyle = C.fringe; g.lineWidth = 7; g.stroke(); shape(G.green.poly, C.green, 1.5); } else { const s = this.to(G.green.c), r = Math.max(9, (G.green.f && G.green.b ? dist(G.green.f, G.green.b) / 2 : 12) * ppm); g.beginPath(); g.arc(s.x, s.y, r, 0, 7); g.fillStyle = C.green; g.fill(); g.strokeStyle = C.ink; g.lineWidth = 2.5; g.stroke(); } }
+    if (G.tee) { const s = this.to(G.tee); g.fillStyle = C.fair2; g.strokeStyle = C.ink; g.lineWidth = 2.5; g.beginPath(); g.roundRect(s.x - 17, s.y - 10, 34, 20, 6); g.fill(); g.stroke(); }
   }
   tile(z, x, y) {
     const k = `${z}/${y}/${x}`; let t = this.tiles.get(k);
-    if (!t) { t = new Image(); t.onload = () => { t.ok = true; this.draw(); }; t.onerror = () => { t.bad = true; this.failed = true; this.on.tileError?.(); }; t.src = `${TILE}${k}?token=${encodeURIComponent(this.hole.key)}`; this.tiles.set(k, t); if (this.tiles.size > 220) this.tiles.delete(this.tiles.keys().next().value); }
+    if (!t) { t = new Image(); const url = src(this.hole.key, z, x, y); let tries = 0; t.onload = () => { t.ok = true; this.draw(); }; t.onerror = () => { forget(url); if (this.dead) return; if (++tries < 4) setTimeout(() => { if (!this.dead) t.src = url; }, 1200 * tries); else this.on.tileError?.(); }; t.src = url; this.tiles.set(k, t); if (this.tiles.size > 220) this.tiles.delete(this.tiles.keys().next().value); }
     return t.ok ? t : null;
   }
   imagery(g) {
-    const z = Math.max(3, Math.min(19, Math.round(Math.log2(this.scale / 256) + .4))), n = 2 ** z, cs = [[0, 0], [this.w, 0], [0, this.h], [this.w, this.h]].map(([x, y]) => merc(this.from(x, y)));
+    const z = Math.max(3, Math.min(19, Math.round(Math.log2(this.scale / 256) + (this.d > 1 ? .9 : .4)))), n = 2 ** z, cs = [[0, 0], [this.w, 0], [0, this.h], [this.w, this.h]].map(([x, y]) => merc(this.from(x, y)));
     const x0 = Math.floor(Math.min(...cs.map(c => c.x)) * n), x1 = Math.floor(Math.max(...cs.map(c => c.x)) * n), y0 = Math.floor(Math.min(...cs.map(c => c.y)) * n), y1 = Math.floor(Math.max(...cs.map(c => c.y)) * n);
     if ((x1 - x0) * (y1 - y0) > 120) return; g.save(); g.translate(this.w / 2, this.h / 2); g.rotate(this.rot); const s = this.scale / n;
     for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) { const X = (x / n - this.c.x) * this.scale, Y = (y / n - this.c.y) * this.scale; let t = this.tile(z, x, y); if (t) { g.drawImage(t, X, Y, s + .6, s + .6); continue; } for (let u = 1; u < 4; u++) { const p = this.tiles.get(`${z - u}/${y >> u}/${x >> u}`); if (p?.ok) { const q = 256 >> u; g.drawImage(p, (x & (1 << u) - 1) * q, (y & (1 << u) - 1) * q, q, q, X, Y, s + .6, s + .6); break; } } }
     g.restore();
   }
   paint() {
-    if (!this.w || !this.hole) return; const g = this.cv.getContext('2d'), H = this.hole, G = H.geo ?? {}, sat = H.mode === 'sat' && H.key; g.setTransform(this.d, 0, 0, this.d, 0, 0);
-    if (sat) { g.fillStyle = '#16301f'; g.fillRect(0, 0, this.w, this.h); this.imagery(g); } else { this.terrain(); g.imageSmoothingEnabled = false; g.drawImage(this.low, 0, 0, this.low.width * PX, this.low.height * PX); g.imageSmoothingEnabled = true; }
-    const dot = (p, c, r = 6) => { const s = this.to(p); g.fillStyle = '#0c1a13'; g.fillRect(s.x - r - 2, s.y - r - 2, r * 2 + 4, r * 2 + 4); g.fillStyle = c; g.fillRect(s.x - r, s.y - r, r * 2, r * 2); };
-    const line = (a, b, c) => { const p = this.to(a), q = this.to(b); for (const [w, k] of [[6, '#0c1a13'], [3, c]]) { g.strokeStyle = k; g.lineWidth = w; g.setLineDash([10, 6]); g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(q.x, q.y); g.stroke(); } g.setLineDash([]); };
-    if (sat && G.green?.poly) { this.path(g, G.green.poly, 1); g.strokeStyle = '#f6efd6'; g.lineWidth = 2; g.stroke(); }
+    if (!this.w || !this.hole) return; const g = this.cv.getContext('2d'), H = this.hole, G = H.geo ?? {}, sat = H.mode === 'sat'; g.setTransform(this.d, 0, 0, this.d, 0, 0);
+    if (sat) { g.fillStyle = C.ink; g.fillRect(0, 0, this.w, this.h); this.imagery(g); } else this.terrain(g);
+    const dot = (p, c, r = 6) => { const s = this.to(p); g.beginPath(); g.arc(s.x, s.y, r + 1, 0, 7); g.fillStyle = c; g.fill(); g.strokeStyle = C.ink; g.lineWidth = 2.5; g.stroke(); };
+    const line = (a, b, c) => { const p = this.to(a), q = this.to(b); for (const [w, k] of [[7, C.ink], [3, c]]) { g.strokeStyle = k; g.lineWidth = w; g.lineCap = 'round'; g.setLineDash([]); g.beginPath(); g.moveTo(p.x, p.y); g.lineTo(q.x, q.y); g.stroke(); } g.setLineDash([]); };
+    if (sat && G.green?.poly) { this.path(g, G.green.poly, 1); g.strokeStyle = C.cream; g.lineWidth = 2; g.stroke(); }
     if (sat || H.edit) for (const z of G.haz ?? []) { if (z.p) dot(z.p, z.kind === 'water' ? C.water : C.sand, 4); else if (sat) { this.path(g, z.poly, 1); g.strokeStyle = z.kind === 'water' ? C.wave : C.sand; g.lineWidth = 1.5; g.stroke(); } }
-    if (G.tee && (sat || H.edit)) dot(G.tee, '#f6efd6', 5);
-    if (H.edit) { if (G.green?.f) dot(G.green.f, '#8ccf5a', 4); if (G.green?.b) dot(G.green.b, '#8ccf5a', 4); }
-    for (const a of H.arcs ?? []) { const s = this.to(H.start), r = a.m * this.ppm(); g.strokeStyle = 'rgba(246,239,214,.65)'; g.lineWidth = 2; const up = H.target ? this.to(H.target) : { x: s.x, y: s.y - 9 }, t = Math.atan2(up.y - s.y, up.x - s.x); g.beginPath(); g.arc(s.x, s.y, r, t - .32, t + .32); g.stroke(); this.tag(g, a.name, s.x + r * Math.cos(t + .32), s.y + r * Math.sin(t + .32), 12); }
-    if (H.start && H.target) { line(H.start, H.target, '#f6efd6'); if (G.green?.c) line(H.target, G.green.c, '#ffd84d'); }
-    for (const s of H.shots ?? []) dot(s.p, '#ff9f5a', 3);
-    if (G.green?.c) { const s = this.to(G.green.c); g.fillStyle = '#0c1a13'; g.fillRect(s.x - 2, s.y - 34, 5, 36); g.fillStyle = '#f6efd6'; g.fillRect(s.x - 1, s.y - 33, 3, 34); g.fillStyle = '#e4433a'; for (let i = 0; i < 4; i++) g.fillRect(s.x + 2, s.y - 33 + i * 3, [18, 14, 14, 8][i], 3.3); }
-    if (H.target) { const s = this.to(H.target); for (const [w, c] of [[7, '#0c1a13'], [3, '#ffd84d']]) { g.strokeStyle = c; g.lineWidth = w; g.strokeRect(s.x - 13, s.y - 13, 26, 26); } g.fillStyle = '#ffd84d'; g.fillRect(s.x - 2, s.y - 2, 4, 4); if (H.labels) { const a = this.to(H.start), b = G.green?.c && this.to(G.green.c); this.tag(g, H.labels[0], (a.x + s.x) / 2, (a.y + s.y) / 2); if (b && H.labels[1]) this.tag(g, H.labels[1], (b.x + s.x) / 2, (b.y + s.y) / 2); } }
-    if (H.me) { const s = this.to(H.me), r = (H.acc ?? 0) * this.ppm(); g.fillStyle = 'rgba(90,170,255,.22)'; g.beginPath(); g.arc(s.x, s.y, r, 0, 7); g.fill(); dot(H.me, '#5aaaff', 6); }
+    if (G.tee && (sat || H.edit)) dot(G.tee, C.cream, 5);
+    if (H.edit) { if (G.green?.f) dot(G.green.f, C.green, 4); if (G.green?.b) dot(G.green.b, C.green, 4); }
+    for (const a of H.arcs ?? []) { const s = this.to(H.start), r = a.m * this.ppm(); g.strokeStyle = 'rgba(28,59,43,.6)'; g.lineWidth = 2; const up = H.target ? this.to(H.target) : { x: s.x, y: s.y - 9 }, t = Math.atan2(up.y - s.y, up.x - s.x); g.beginPath(); g.arc(s.x, s.y, r, t - .32, t + .32); g.stroke(); this.tag(g, a.name, s.x + r * Math.cos(t + .32), s.y + r * Math.sin(t + .32), 12); }
+    if (H.start && H.target) { line(H.start, H.target, C.cream); if (G.green?.c && dist(H.target, G.green.c) > 8) line(H.target, G.green.c, C.gold); }
+    for (const l of H.legs ?? []) { line(l.from.p, l.to.p, '#e79a92'); const a = this.to(l.from.p), b = this.to(l.to.p); this.tag(g, l.label, (a.x + b.x) / 2, (a.y + b.y) / 2, 13); }
+    if (H.start) dot(H.start, C.cream, 6);
+    for (const s of H.shots ?? []) dot(s.p, '#e79a92', 4);
+    if (G.green?.c) { const s = this.to(G.green.c); g.lineCap = g.lineJoin = 'round'; g.strokeStyle = C.ink; g.lineWidth = 3; g.beginPath(); g.moveTo(s.x, s.y); g.lineTo(s.x, s.y - 38); g.stroke(); g.fillStyle = C.red; g.beginPath(); g.moveTo(s.x, s.y - 38); g.quadraticCurveTo(s.x + 12, s.y - 42, s.x + 24, s.y - 32); g.quadraticCurveTo(s.x + 12, s.y - 26, s.x, s.y - 22); g.closePath(); g.fill(); g.lineWidth = 2; g.stroke(); }
+    if (H.target) { const s = this.to(H.target); for (const [w, c] of [[8, C.ink], [4, C.gold]]) { g.strokeStyle = c; g.lineWidth = w; g.beginPath(); g.arc(s.x, s.y, 19, 0, 7); g.stroke(); } g.fillStyle = C.ink; g.beginPath(); g.arc(s.x, s.y, 3, 0, 7); g.fill(); if (H.labels) { const a = this.to(H.start), b = G.green?.c && this.to(G.green.c); const side = (p, q) => { const d = Math.hypot(q.x - p.x, q.y - p.y); if (d < 56) return null; let nx = (q.y - p.y) / d, ny = -(q.x - p.x) / d; if (nx < 0) { nx = -nx; ny = -ny; } return [(p.x + q.x) / 2 + nx * 38, (p.y + q.y) / 2 + ny * 38]; }, one = side(a, s), two = b && side(s, b); if (one) this.tag(g, H.labels[0], ...one, 21); else this.tag(g, H.labels[0], s.x + 52, s.y + 8, 21); if (b && H.labels[1]) two ? this.tag(g, H.labels[1], ...two, 21, C.gold, C.ink) : this.tag(g, H.labels[1], s.x + 52, s.y - 26, 21, C.gold, C.ink); } }
+    if (H.me) { const s = this.to(H.me), r = (H.acc ?? 0) * this.ppm(); g.fillStyle = 'rgba(47,127,196,.22)'; g.beginPath(); g.arc(s.x, s.y, r, 0, 7); g.fill(); dot(H.me, '#2f7fc4', 6); }
   }
-  tag(g, t, x, y, f = 18) { g.font = `700 ${f}px Body, sans-serif`; const w = g.measureText(t).width + 14, h = f + 8; x = Math.max(w / 2 + 4, Math.min(this.w - w / 2 - 4, x)); g.fillStyle = '#0c1a13'; g.fillRect(x - w / 2, y - h / 2, w, h); g.fillStyle = '#f6efd6'; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(t, x, y + 1); }
+  tag(g, t, x, y, f = 18, bg = C.ink, fg = C.cream) { g.font = `700 ${f}px Body, sans-serif`; const w = g.measureText(t).width + 20, h = f + 8; x = Math.max(w / 2 + 4, Math.min(this.w - w / 2 - 4, x)); g.fillStyle = bg; g.beginPath(); g.roundRect(x - w / 2, y - h / 2, w, h, h / 2); g.fill(); if (bg !== C.ink) { g.strokeStyle = C.ink; g.lineWidth = 2; g.stroke(); } g.fillStyle = fg; g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillText(t, x, y + 1); }
 }

@@ -1,4 +1,5 @@
 // Cards published online in yards (GolfPass). Par and stroke index match Hole19 for all four courses.
+import { HOLES } from './holes.js';
 const n = s => s.split(' ').map(Number);
 const m = s => n(s).map(y => Math.round(y * 0.9144));
 const REGION = { s: -29.62, w: 31.1, n: -29.42, e: 31.3 };
@@ -19,7 +20,7 @@ export const BUILTIN = [
       { name: 'Blue', len: m('108 118 342 135 178 121 272 167 168 166 155 475 163 327 190 102 83 372') },
       { name: 'Red', len: m('103 109 329 119 159 117 261 162 153 151 149 464 156 322 141 97 72 341') }],
     note: 'A third website lists different stroke indexes. From the Blue tee, hole 14 is 299 m on one website and 360 m on another.' },
-  { id: 'zimbali-lakes', name: 'Zimbali Lakes', match: 'zimbali.*lake', region: REGION,
+  { id: 'zimbali-lakes', name: 'Zimbali Lakes', newer: true, match: 'zimbali.*lake', region: REGION,
     par: n('4 4 5 3 4 4 3 5 4 4 4 4 5 3 4 5 3 4'), si: n('5 13 1 15 17 7 11 3 9 18 2 16 4 6 14 10 8 12'),
     tees: [
       { name: 'Big Easy (yellow)', len: m('455 329 582 174 371 410 194 547 371 290 431 282 530 192 335 528 180 382') },
@@ -34,4 +35,8 @@ export const BUILTIN = [
       { name: 'Blue', len: m('361 306 475 408 159 459 350 350 179 343 155 519 363 138 346 348 416 422') },
       { name: 'Red', len: m('317 265 410 359 159 422 325 317 142 338 151 448 313 119 324 257 416 359') }] }
 ];
+const ll = ([lat, lon]) => ({ lat, lon }), made = {};
+const mid = g => { let s = 0, x = 0, y = 0; const [o] = g; g.forEach((a, i) => { const b = g.at(i - 1), k = (b[1] - o[1]) * (a[0] - o[0]) - (a[1] - o[1]) * (b[0] - o[0]); s += k; x += (a[1] + b[1] - 2 * o[1]) * k; y += (a[0] + b[0] - 2 * o[0]) * k; }); return { lat: o[0] + y / 3 / s, lon: o[1] + x / 3 / s }; };
+/** Map points that come with the app, by hole. */
+export const builtinGeo = id => made[id] ??= Object.fromEntries((HOLES[id] ?? []).map((h, i) => { const tee = ll(h.t), c = mid(h.g); return [i, { src: h.s, tee, green: { c, poly: h.g.map(ll) }, line: [tee, ...h.l.map(ll), c], fair: h.f.map(f => f.map(ll)), haz: [...h.b.map(p => ({ kind: 'bunker', poly: p.map(ll) })), ...h.w.map(p => ({ kind: 'water', poly: p.map(ll) }))] }]; }));
 export const blankCourse = (id, name) => ({ id, name, custom: true, par: Array(18).fill(4), si: Array.from({ length: 18 }, (_, i) => i + 1), tees: [{ name: 'My tee', len: Array(18).fill(null) }] });
