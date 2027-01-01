@@ -41,6 +41,7 @@ export class HoleMap {
   zoom(k, x = this.w / 2, y = this.h / 2) { const p = merc(this.from(x, y)); this.scale *= k; this.cap(); const q = merc(this.from(x, y)); this.c.x += p.x - q.x; this.c.y += p.y - q.y; this.draw(); }
   pos(e) { const r = this.cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; }
   down(e) {
+    this.touched = Date.now();
     this.cv.setPointerCapture(e.pointerId); const p = this.pos(e); this.ptr.set(e.pointerId, p); this.moved = this.ptr.size > 1; this.start = p;
     const t = this.hole?.target && this.to(this.hole.target); this.drag = this.ptr.size === 1 && t && Math.hypot(t.x - p.x, t.y - p.y) < 46; if (this.drag) this.grab = { x: t.x - p.x, y: t.y - p.y };
   }
