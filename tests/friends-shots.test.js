@@ -17,7 +17,7 @@ test('shots: add, delete in the middle, lengths', () => {
 test('wind', () => { const w = { kmh: 16.09, from: 0 }; assert.equal(Math.round(plays(150, 0, w).m), 165); assert.equal(plays(150, 0, w).word, 'into you'); assert.equal(Math.round(plays(150, Math.PI, w).m), 143); assert.equal(plays(150, Math.PI, w).word, 'behind you'); assert.equal(plays(150, Math.PI / 2, w).word, 'from the left'); assert.equal(plays(150, -Math.PI / 2, w).word, 'from the right'); });
 test('built in holes agree with the card', () => {
   for (const id of ['umhlali', 'simbithi', 'zimbali-cc']) { const c = BUILTIN.find(x => x.id === id), G = builtinGeo(id); assert.equal(Object.keys(G).length, 18);
-    for (let i = 0; i < 18; i++) { const g = G[i], len = g.line.slice(1).reduce((s, p, k) => s + dist(g.line[k], p), 0), w = c.tees[1].len[i], d = greenDistances(g.tee, g.green); assert.ok(Math.abs(len - w) <= Math.max(12, w * .09), `${id} ${i + 1}: map ${Math.round(len)}, card ${w}`); assert.ok(inside(g.green.c, g.green.poly), id + i); assert.ok(d.f < d.c && d.c < d.b && d.b - d.f > 8 && d.b - d.f < 50, `${id} ${i + 1}`); } }
+    for (let i = 0; i < 18; i++) { const g = G[i], len = g.line.slice(1).reduce((s, p, k) => s + dist(g.line[k], p), 0), w = c.tees[1].len[i], d = greenDistances(g.tee, g.green); assert.ok(Math.abs(len - w) <= (id === 'umhlali' && (i === 1 || i === 4) ? 5 : Math.max(12, w * .09)), `${id} ${i + 1}: map ${Math.round(len)}, card ${w}`); assert.ok(inside(g.green.c, g.green.poly), id + i); assert.ok(d.f < d.c && d.c < d.b && d.b - d.f > 8 && d.b - d.f < 50, `${id} ${i + 1}`); } }
   assert.deepEqual(builtinGeo('zimbali-lakes'), {});
 });
 test('advice quotes real numbers and stays quiet without evidence', () => {
